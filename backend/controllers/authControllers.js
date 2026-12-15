@@ -31,7 +31,7 @@ export const authRegister=async (req,res,next)=>{
     catch(err){
         next(err)
     }
-},
+};
 export const authLogin = async (req, res, next) => {
   try {
     const user = await loginUser(req.body);
@@ -78,7 +78,7 @@ export const refreshAccessToken = async (req, res) => {
         message: "Refresh token not provided"
       });
     }
-
+    
     // 2. Verify refresh token
     const decoded = jwt.verify(
       refreshToken,
