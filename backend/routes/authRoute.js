@@ -1,7 +1,7 @@
 import express from 'express'
 import authMiddleware from '../middleware/authMiddleware.js'
 import adminMiddleware from '../middleware/adminMiddleware.js'
-import { authRegister,authLogin,refreshAccessToken,logout,getAllUsersAdmin,updateUserAdmin} from '../controllers/authControllers.js'
+import { authRegister,authLogin,refreshAccessToken,getAllUsersAdmin,updateUserAdmin} from '../controllers/authControllers.js'
 import User from '../models/authModels.js'
 import { createAndStoreOtp } from '../utils/otpStorage.js'
 import sendEmail from '../utils/sendEmail.js'
@@ -10,7 +10,7 @@ import { verifyEmailOtp } from '../controllers/authControllers.js'
 const routeAuth=express.Router()
 routeAuth.post('/register',authRegister)
 routeAuth.post('/login',authLogin)
-routeAuth.post("/logout", logout);
+// routeAuth.post("/logout", logout);
 routeAuth.post('/refresh', refreshAccessToken);
 routeAuth.post("/verify-email", verifyEmailOtp);
 routeAuth.get('/check-auth', authMiddleware, async (req, res) => {
