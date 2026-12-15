@@ -107,3 +107,33 @@ export const updateUser = async (id, userData) => {
 
   return await User.findById(id).select("-password -refreshTokenHash");
 };
+// authService.js
+
+export const logoutUser = async (refreshToken) => {
+    if (!refreshToken) {
+        return;
+    }
+
+    // Decode the token to identify the user.
+    // We don't need to verify its expiry to revoke it.
+    const decoded = jwt.decode(refreshToken);
+
+    if (!decoded?.id) {
+        return;
+    }
+
+    const user = await User.findById(decoded.id)
+        .select("+refreshTokenHash");
+
+    if (!user) {
+        return;
+    }
+
+    // Make sure the provided token matches the stored token hash.
+    const hashedToken = hashToken(refreshToken);
+
+    if (hashedToken === user.refreshTokenHash) {
+        user.refreshTokenHash = undefined;
+        await user.save();
+    }
+};

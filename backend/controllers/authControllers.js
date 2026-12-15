@@ -1,4 +1,4 @@
-import { register,loginUser,getAllUsers,updateUser } from "../services/authService.js";
+import { register,loginUser,getAllUsers,updateUser,logoutUser } from "../services/authService.js";
 import jwt from 'jsonwebtoken'
 import User from "../models/authModels.js";
 import {createHash}from 'crypto'
@@ -179,6 +179,26 @@ export const verifyEmailOtp = async (req, res, next) => {
         return res.status(200).json({
             success: true,
             message: "Email verified successfully"
+        });
+
+    } catch (error) {
+        next(error);
+    }
+};
+export const authLogout = async (req, res, next) => {
+    try {
+        const refreshToken = req.cookies?.refreshToken;
+
+        // Remove the refresh token hash from MongoDB
+        await logoutUser(refreshToken);
+
+        // Remove both cookies from the browser
+        res.clearCookie("accessToken", cookieOptions);
+        res.clearCookie("refreshToken", cookieOptions);
+
+        return res.status(200).json({
+            success: true,
+            message: "Logout successful"
         });
 
     } catch (error) {
