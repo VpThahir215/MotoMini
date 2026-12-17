@@ -216,8 +216,12 @@ const Checkout = () => {
           payment
         );
       } catch (createOrderError) {
-        // Rotate key if the backend rejected/failed this attempt so user can retry cleanly
-        clearCheckoutIdempotency();
+        // Keep the key on network/5xx errors so a retry can recover an already-created order;
+        // rotate only on 4xx client/conflict rejections so the user is never stuck.
+        const status = createOrderError.response?.status;
+        if (status && status >= 400 && status < 500) {
+          clearCheckoutIdempotency();
+        }
         throw createOrderError;
       }
 
