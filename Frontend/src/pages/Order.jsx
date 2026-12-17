@@ -1,6 +1,6 @@
 
 import React, { useEffect, useState } from "react";
-import { getOrders } from "../services/ orderService";
+import { getOrders } from "../services/orderService";
 
 const MyOrders = () => {
   const [orders, setOrders] = useState([]);

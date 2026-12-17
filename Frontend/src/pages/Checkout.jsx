@@ -45,17 +45,26 @@ const Checkout = () => {
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const phoneRegex = /^[0-9]{10}$/;
 
-  // Generate or reuse idempotency key
-  const [idempotencyKey] = useState(() => {
-    let key = sessionStorage.getItem("checkoutIdempotencyKey");
+  // Get or rotate idempotency key when checkout payload changes
+  const getCheckoutIdempotencyKey = (payloadSnapshot) => {
+    const serialized = JSON.stringify(payloadSnapshot);
+    const savedKey = sessionStorage.getItem("checkoutIdempotencyKey");
+    const savedHash = sessionStorage.getItem("checkoutIdempotencyHash");
 
-    if (!key) {
-      key = crypto.randomUUID();
-      sessionStorage.setItem("checkoutIdempotencyKey", key);
+    if (savedKey && savedHash === serialized) {
+      return savedKey;
     }
 
-    return key;
-  });
+    const newKey = crypto.randomUUID();
+    sessionStorage.setItem("checkoutIdempotencyKey", newKey);
+    sessionStorage.setItem("checkoutIdempotencyHash", serialized);
+    return newKey;
+  };
+
+  const clearCheckoutIdempotency = () => {
+    sessionStorage.removeItem("checkoutIdempotencyKey");
+    sessionStorage.removeItem("checkoutIdempotencyHash");
+  };
 
   const product = state?.product;
   const cartItems = state?.cartItems || [];
@@ -99,8 +108,6 @@ const Checkout = () => {
 
   const handlePlaceOrder = async () => {
     if (isProcessing) return;
-
-    console.log("SELECTED PAYMENT METHOD:", payment);
 
     // 1. Validate customer details
     if (!formData.name.trim()) {
@@ -160,25 +167,31 @@ const Checkout = () => {
       ? [{ ...product, quantity }]
       : items;
 
+    const formattedProducts = orderProducts.map((item) => ({
+      productId: item._id,
+      quantity: item.quantity,
+    }));
+
     const order = {
       customer: formData,
       paymentMethod: payment,
-      products: orderProducts.map((item) => ({
-        productId: item._id,
-        quantity: item.quantity,
-      })),
+      products: formattedProducts,
     };
+
+    const requestIdempotencyKey = getCheckoutIdempotencyKey({
+      paymentMethod: payment,
+      products: formattedProducts,
+      customer: formData,
+    });
 
     try {
       setIsProcessing(true);
 
-      console.log("Payment condition:", payment === "cod");
-
       // 2. Cash on Delivery
       if (payment === "cod") {
-        await placeOrder(order);
+        await placeOrder(order, requestIdempotencyKey);
 
-        sessionStorage.removeItem("checkoutIdempotencyKey");
+        clearCheckoutIdempotency();
 
         toast.success("Order placed successfully!");
 
@@ -194,11 +207,19 @@ const Checkout = () => {
       }
 
       // 4. Create Razorpay order through backend
-      const response = await createPaymentOrder(
-        order.products,
-        formData,
-        idempotencyKey
-      );
+      let response;
+      try {
+        response = await createPaymentOrder(
+          order.products,
+          formData,
+          requestIdempotencyKey,
+          payment
+        );
+      } catch (createOrderError) {
+        // Rotate key if the backend rejected/failed this attempt so user can retry cleanly
+        clearCheckoutIdempotency();
+        throw createOrderError;
+      }
 
       if (!response?.success || !response?.order) {
         throw new Error("Unable to create payment order.");
@@ -232,11 +253,6 @@ const Checkout = () => {
         // Razorpay payment success callback
         handler: async function (paymentResponse) {
           try {
-            console.log(
-              "Razorpay payment response:",
-              paymentResponse
-            );
-
             // 6. Verify payment with MotoMini backend
             const verification = await verifyPayment({
               razorpay_order_id:
@@ -257,7 +273,7 @@ const Checkout = () => {
             }
 
             // Only navigate after backend verification
-            sessionStorage.removeItem("checkoutIdempotencyKey");
+            clearCheckoutIdempotency();
 
             toast.success("Payment successful! Order confirmed.");
 
@@ -521,6 +537,7 @@ const Checkout = () => {
             </div>
 
             <button
+              type="button"
               onClick={handlePlaceOrder}
               disabled={isProcessing}
               className="w-full mt-12 bg-yellow-500 text-black py-5 uppercase tracking-[4px] font-bold hover:bg-yellow-400 transition disabled:opacity-50 disabled:cursor-not-allowed"

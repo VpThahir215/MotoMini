@@ -1,11 +1,11 @@
 import api from "./api";
 
 export const placeOrder = async (order, idempotencyKey) => {
-  const response = await api.post("/orders", order, {
-    headers: {
-      "Idempotency-Key": idempotencyKey
-    }
-  });
+  const config = idempotencyKey
+    ? { headers: { "Idempotency-Key": idempotencyKey } }
+    : undefined;
+
+  const response = await api.post("/orders", order, config);
 
   return response.data;
 };
@@ -13,14 +13,16 @@ export const placeOrder = async (order, idempotencyKey) => {
 export const createPaymentOrder = async (
     products,
     customer,
-    idempotencyKey
+    idempotencyKey,
+    paymentMethod
 ) => {
 
     const response = await api.post(
         "/payments/create-order",
         {
             products,
-            customer
+            customer,
+            paymentMethod
         },
         {
             headers: {

@@ -5,9 +5,7 @@ import {
   FiMoreHorizontal,
   FiEye,
 } from "react-icons/fi";
-import { getOredersAdmin } from "../../services/ orderService";
-import Orders from "../../pages/admin/ Orders";
-import { UpdateOrder } from "../../services/ orderService";
+import { getOredersAdmin, UpdateOrder } from "../../services/orderService";
 import toast from "react-hot-toast";
 const OrderTable = () => {
   const [order,setOrder]=useState([])
