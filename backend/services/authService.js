@@ -26,8 +26,6 @@ export const register=async ({name,email,password,role,isblocked})=>{
 export const loginUser = async ({ email, password }) => {
 
     const data = await User.findOne({ email });
-    console.log("dataaaaaa",data);
-    
 
     if (!data) {
         throw new Error('Invalid email or password');
@@ -43,8 +41,6 @@ export const loginUser = async ({ email, password }) => {
     const payload = {
         id: data._id
     };
-    console.log("ACCESS:", !!process.env.ACCESS_TOKEN_SECRET);
-console.log("REFRESH:", !!process.env.REFRESH_TOKEN_SECRET);
 
     // Generate access token
     const accessToken = jwt.sign(
@@ -70,9 +66,7 @@ console.log("REFRESH:", !!process.env.REFRESH_TOKEN_SECRET);
     // Store hashed refresh token in database
     data.refreshTokenHash = hashedRefreshToken;
 
-    console.log(" first  LOGIN HASH:", hashedRefreshToken);
     await data.save();
-    console.log("LOGIN HASH:", hashedRefreshToken);
     
 
     return {

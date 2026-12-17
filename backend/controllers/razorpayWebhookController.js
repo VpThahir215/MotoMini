@@ -3,6 +3,7 @@ import { createHmac, timingSafeEqual } from "crypto";
 
 import WebhookEvent from "../models/webhookEventModel.js";
 import Order from "../models/orderModel.js";
+import { confirmPaidOrderAndDeductStock } from "../services/paymentService.js";
 
 export const handleRazorpayWebhook = async (req, res) => {
   let eventRecord;
@@ -162,56 +163,17 @@ export const handleRazorpayWebhook = async (req, res) => {
         throw new Error("Payment amount or currency mismatch");
       }
 
-      // Never overwrite a refunded order
-      if (order.paymentStatus === "Refunded") {
+      // Confirm order and deduct stock atomically (idempotent against /verify and duplicate webhooks)
+      const result = await confirmPaidOrderAndDeductStock({
+        orderId: order._id,
+        razorpayPaymentId: payment.id
+      });
+
+      if (result.refunded) {
         console.log(
           "Captured payment received for a refunded order:",
           order._id
         );
-
-      } else if (order.paymentStatus === "Paid") {
-
-        // Allow duplicate processing only for the same payment
-        if (
-          order.razorpayPaymentId !== payment.id
-        ) {
-          throw new Error(
-            "Order already paid with a different payment"
-          );
-        }
-
-      } else {
-
-        // Update only if the order is still pending
-        const updatedOrder = await Order.findOneAndUpdate(
-          {
-            _id: order._id,
-            paymentStatus: "Pending"
-          },
-          {
-            $set: {
-              paymentStatus: "Paid",
-              razorpayPaymentId: payment.id
-            }
-          },
-          {
-            new: true
-          }
-        );
-
-        // Check whether another process updated the order
-        if (!updatedOrder) {
-          const latestOrder = await Order.findById(order._id);
-
-          if (
-            latestOrder?.paymentStatus !== "Paid" ||
-            latestOrder?.razorpayPaymentId !== payment.id
-          ) {
-            throw new Error(
-              "Could not update payment status"
-            );
-          }
-        }
       }
     }
 

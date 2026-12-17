@@ -2,14 +2,27 @@
 import Order from "../models/orderModel.js";
 import Product from "../models/productModel.js";
 import mongoose from "mongoose";
+import clearProductCache from "../utils/clearProductCache.js";
 
+const createHttpError = (message, statusCode) => {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+};
 
 export const createOrder = async (userId, orderData) => {
     const { customer, paymentMethod, products } = orderData;
 
+    if (paymentMethod !== "cod") {
+        throw createHttpError(
+            "Only Cash on Delivery orders can be placed through /api/orders",
+            400
+        );
+    }
+
     // 1. Validate products array
     if (!Array.isArray(products) || products.length === 0) {
-        throw new Error("Your order must contain at least one product");
+        throw createHttpError("Your order must contain at least one product", 400);
     }
 
     // 2. Validate quantities before starting the transaction
@@ -17,7 +30,7 @@ export const createOrder = async (userId, orderData) => {
         const quantity = Number(item.quantity);
 
         if (!Number.isInteger(quantity) || quantity < 1) {
-            throw new Error("Invalid product quantity");
+            throw createHttpError("Invalid product quantity", 400);
         }
     }
 
@@ -58,12 +71,13 @@ export const createOrder = async (userId, orderData) => {
                         item.productId
                     ).session(session);
 
-                    if (!existingProduct) {
-                        throw new Error("Product not found");
+                    if (!existingProduct || existingProduct.isDeleted) {
+                        throw createHttpError("Product not found", 404);
                     }
 
-                    throw new Error(
-                        `Insufficient stock for ${existingProduct.name}`
+                    throw createHttpError(
+                        `Insufficient stock for ${existingProduct.name}`,
+                        409
                     );
                 }
 
@@ -74,7 +88,7 @@ export const createOrder = async (userId, orderData) => {
                     brand: product.brand,
                     category: product.category,
                     price: product.price,
-                    image: product.image,
+                    image: product.image?.url || product.image,
                     description: product.description,
                     quantity
                 });
@@ -94,7 +108,9 @@ export const createOrder = async (userId, orderData) => {
                 [{
                     user: userId,
                     customer,
-                    paymentMethod,
+                    paymentMethod: "cod",
+                    paymentStatus: "Pending",
+                    stockDeducted: true,
                     products: orderProducts,
                     subtotal,
                     total
@@ -104,6 +120,8 @@ export const createOrder = async (userId, orderData) => {
 
             newOrder = createdOrders[0];
         });
+
+        await clearProductCache().catch(() => {});
 
         return newOrder;
 

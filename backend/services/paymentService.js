@@ -1,16 +1,30 @@
 
+import mongoose from "mongoose";
 import Product from "../models/productModel.js";
 import Order from "../models/orderModel.js";
 import razorpay from "../config/razorpay.js";
 import { generateRequestHash } from "../utils/generateRequestHash.js";
 import Idempotency from "../models/idempotencyModel.js";
+import clearProductCache from "../utils/clearProductCache.js";
+
+const ONLINE_PAYMENT_METHODS = ["upi", "card", "bank", "razorpay"];
+
+const createHttpError = (message, statusCode) => {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+};
 
 export const createRazorpayOrder = async (
     userId,
     products,
     customer,
-    idempotencyKey
+    idempotencyKey,
+    paymentMethod = "razorpay"
 ) => {
+    const normalizedPaymentMethod = ONLINE_PAYMENT_METHODS.includes(paymentMethod)
+        ? paymentMethod
+        : "razorpay";
 
     // 1. Generate request fingerprint
     // Includes products AND customer details
@@ -25,8 +39,9 @@ export const createRazorpayOrder = async (
     if (existingRequest) {
 
         if (existingRequest.requestHash !== requestHash) {
-            throw new Error(
-                "Idempotency key reused with different request"
+            throw createHttpError(
+                "Idempotency key reused with different request",
+                409
             );
         }
 
@@ -35,19 +50,21 @@ export const createRazorpayOrder = async (
         }
 
         if (existingRequest.status === "Processing") {
-            throw new Error(
-                "Payment request is already processing"
+            throw createHttpError(
+                "Payment request is already processing",
+                409
             );
         }
 
         if (existingRequest.status === "Failed") {
-            throw new Error(
-                "Previous payment request failed"
+            throw createHttpError(
+                "Previous payment request failed",
+                409
             );
         }
     }
 
-    // 3. Validate products and calculate total
+    // 3. Validate products and calculate total (do NOT deduct stock before payment capture)
     let totalAmount = 0;
     const orderProducts = [];
 
@@ -56,7 +73,7 @@ export const createRazorpayOrder = async (
         const quantity = Number(item.quantity);
 
         if (!Number.isInteger(quantity) || quantity < 1) {
-            throw new Error("Invalid quantity");
+            throw createHttpError("Invalid quantity", 400);
         }
 
         const product = await Product.findOne({
@@ -65,12 +82,13 @@ export const createRazorpayOrder = async (
         });
 
         if (!product) {
-            throw new Error("Product not found");
+            throw createHttpError("Product not found", 404);
         }
 
         if (product.stock < quantity) {
-            throw new Error(
-                `Insufficient stock for ${product.name}`
+            throw createHttpError(
+                `Insufficient stock for ${product.name}`,
+                409
             );
         }
 
@@ -89,6 +107,8 @@ export const createRazorpayOrder = async (
         });
     }
 
+    totalAmount = Math.round(totalAmount);
+
     // 4. Create Processing idempotency record
     let idempotencyRecord;
 
@@ -103,8 +123,9 @@ export const createRazorpayOrder = async (
     } catch (error) {
 
         if (error.code === 11000) {
-            throw new Error(
-                "This payment request is already being processed"
+            throw createHttpError(
+                "This payment request is already being processed",
+                409
             );
         }
 
@@ -120,7 +141,7 @@ export const createRazorpayOrder = async (
             receipt: `receipt_${idempotencyRecord._id}`
         });
 
-        // 6. Create pending MotoMini order
+        // 6. Create pending MotoMini order with stockDeducted: false
         const motoMiniOrder = await Order.create({
             user: userId,
 
@@ -135,8 +156,9 @@ export const createRazorpayOrder = async (
                 country: customer.country.trim()
             },
 
-            paymentMethod: "razorpay",
+            paymentMethod: normalizedPaymentMethod,
             paymentStatus: "Pending",
+            stockDeducted: false,
 
             razorpayOrderId: razorpayOrder.id,
 
@@ -170,5 +192,129 @@ export const createRazorpayOrder = async (
         await idempotencyRecord.save();
 
         throw error;
+    }
+};
+
+// Atomically confirm an online order and deduct stock exactly once inside a transaction.
+// Safe against duplicate verification calls, concurrent webhook + verify requests,
+// failed payments, and abandoned checkouts (where stock was never deducted).
+export const confirmPaidOrderAndDeductStock = async ({
+    orderId,
+    razorpayPaymentId
+}) => {
+    const session = await mongoose.startSession();
+    let result;
+    let didDeductStock = false;
+
+    try {
+        await session.withTransaction(async () => {
+            const currentOrder = await Order.findById(orderId).session(session);
+
+            if (!currentOrder) {
+                throw createHttpError("MotoMini order not found", 404);
+            }
+
+            if (currentOrder.paymentStatus === "Refunded") {
+                result = { refunded: true, alreadyVerified: false, order: currentOrder };
+                return;
+            }
+
+            if (currentOrder.paymentStatus === "Paid") {
+                if (currentOrder.razorpayPaymentId !== razorpayPaymentId) {
+                    throw createHttpError(
+                        "Order has already been paid with a different payment",
+                        409
+                    );
+                }
+
+                // Backfill stock deduction only if an older Paid order somehow lacked it
+                if (!currentOrder.stockDeducted) {
+                    for (const item of currentOrder.products) {
+                        const updatedProduct = await Product.findOneAndUpdate(
+                            {
+                                _id: item.product,
+                                stock: { $gte: item.quantity },
+                                isDeleted: false
+                            },
+                            { $inc: { stock: -item.quantity } },
+                            { new: true, session }
+                        );
+
+                        if (!updatedProduct) {
+                            throw createHttpError(
+                                `Insufficient stock for ${item.name || "product"}`,
+                                409
+                            );
+                        }
+                    }
+
+                    currentOrder.stockDeducted = true;
+                    await currentOrder.save({ session });
+                    didDeductStock = true;
+                }
+
+                result = { alreadyVerified: true, refunded: false, order: currentOrder };
+                return;
+            }
+
+            // Transition Pending -> Paid and deduct stock atomically
+            const updatedOrder = await Order.findOneAndUpdate(
+                {
+                    _id: orderId,
+                    paymentStatus: "Pending",
+                    stockDeducted: { $ne: true }
+                },
+                {
+                    $set: {
+                        paymentStatus: "Paid",
+                        razorpayPaymentId,
+                        stockDeducted: true
+                    }
+                },
+                {
+                    new: true,
+                    session
+                }
+            );
+
+            if (!updatedOrder) {
+                throw createHttpError("Order payment status has changed", 409);
+            }
+
+            for (const item of updatedOrder.products) {
+                const updatedProduct = await Product.findOneAndUpdate(
+                    {
+                        _id: item.product,
+                        stock: { $gte: item.quantity },
+                        isDeleted: false
+                    },
+                    {
+                        $inc: { stock: -item.quantity }
+                    },
+                    {
+                        new: true,
+                        session
+                    }
+                );
+
+                if (!updatedProduct) {
+                    throw createHttpError(
+                        `Insufficient stock for ${item.name || "product"}`,
+                        409
+                    );
+                }
+            }
+
+            didDeductStock = true;
+            result = { alreadyVerified: false, refunded: false, order: updatedOrder };
+        });
+
+        if (didDeductStock) {
+            await clearProductCache().catch(() => {});
+        }
+
+        return result;
+    } finally {
+        await session.endSession();
     }
 };

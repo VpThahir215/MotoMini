@@ -33,6 +33,12 @@ const orderSchema = new mongoose.Schema({
         default: "Pending"
     },
 
+    // Tracks whether product stock has been deducted for this order
+    stockDeducted: {
+        type: Boolean,
+        default: false
+    },
+
     // Razorpay transaction details
     razorpayOrderId: {
         type: String,

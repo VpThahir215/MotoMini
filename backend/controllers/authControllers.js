@@ -21,7 +21,6 @@ const cookieOptions = {
 export const authRegister=async (req,res,next)=>{
     try{
         const user=await register(req.body)
-        console.log("Request Body:", user);
         res.status(201).json({
             message:"Registration Successfull.Please verify your email using the OTP sent to you.",
             data:user

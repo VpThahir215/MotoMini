@@ -1,5 +1,8 @@
 
-import { createRazorpayOrder } from "../services/paymentService.js";
+import {
+    createRazorpayOrder,
+    confirmPaidOrderAndDeductStock
+} from "../services/paymentService.js";
 import Order from "../models/orderModel.js";
 import razorpay from "../config/razorpay.js";
 import { verifyRazorpaySignature } from "../utils/verifyRazorpaySignature.js";
@@ -7,7 +10,7 @@ import { verifyRazorpaySignature } from "../utils/verifyRazorpaySignature.js";
 // Create Razorpay order
 export const createPaymentOrder = async (req, res, next) => {
     try {
-        const { products, customer } = req.body;
+        const { products, customer, paymentMethod } = req.body;
 
         const userId = req.user.id;
         const idempotencyKey = req.headers["idempotency-key"];
@@ -60,7 +63,8 @@ export const createPaymentOrder = async (req, res, next) => {
             userId,
             products,
             customer,
-            idempotencyKey
+            idempotencyKey,
+            paymentMethod
         );
 
         return res.status(201).json({
@@ -126,9 +130,16 @@ export const verifyPayment = async (req, res, next) => {
             });
         }
 
-        // 4. Handle repeated verification safely
+        // 4. Handle repeated verification or refunded status safely
+        if (order.paymentStatus === "Refunded") {
+            return res.status(409).json({
+                success: false,
+                message: "This order has been refunded"
+            });
+        }
+
         if (order.paymentStatus === "Paid") {
-            if (order.razorpayPaymentId === razorpay_payment_id) {
+            if (order.razorpayPaymentId === razorpay_payment_id && order.stockDeducted) {
                 return res.status(200).json({
                     success: true,
                     message: "Payment already verified",
@@ -136,10 +147,12 @@ export const verifyPayment = async (req, res, next) => {
                 });
             }
 
-            return res.status(409).json({
-                success: false,
-                message: "This order has already been paid"
-            });
+            if (order.razorpayPaymentId !== razorpay_payment_id) {
+                return res.status(409).json({
+                    success: false,
+                    message: "This order has already been paid"
+                });
+            }
         }
 
         // 5. Fetch payment directly from Razorpay
@@ -147,8 +160,11 @@ export const verifyPayment = async (req, res, next) => {
             razorpay_payment_id
         );
 
-        // 6. Confirm payment belongs to this Razorpay order
-        if (payment.order_id !== razorpay_order_id) {
+        // 6. Confirm payment ID and order ID match
+        if (
+            payment.id !== razorpay_payment_id ||
+            payment.order_id !== razorpay_order_id
+        ) {
             return res.status(400).json({
                 success: false,
                 message: "Payment does not belong to this order"
@@ -176,48 +192,25 @@ export const verifyPayment = async (req, res, next) => {
             });
         }
 
-        // 9. Update order only if it is still pending
-        const updatedOrder = await Order.findOneAndUpdate(
-            {
-                _id: order._id,
-                paymentStatus: "Pending"
-            },
-            {
-                $set: {
-                    paymentStatus: "Paid",
-                    razorpayPaymentId: razorpay_payment_id
-                }
-            },
-            {
-                new: true
-            }
-        );
+        // 9. Atomically mark order Paid and deduct stock inside a MongoDB transaction
+        const result = await confirmPaidOrderAndDeductStock({
+            orderId: order._id,
+            razorpayPaymentId: razorpay_payment_id
+        });
 
-        // 10. Handle concurrent verification requests
-        if (!updatedOrder) {
-            const latestOrder = await Order.findById(order._id);
-
-            if (
-                latestOrder?.paymentStatus === "Paid" &&
-                latestOrder.razorpayPaymentId === razorpay_payment_id
-            ) {
-                return res.status(200).json({
-                    success: true,
-                    message: "Payment already verified",
-                    orderId: latestOrder._id
-                });
-            }
-
+        if (result.refunded) {
             return res.status(409).json({
                 success: false,
-                message: "Order payment status has changed"
+                message: "This order has been refunded"
             });
         }
 
         return res.status(200).json({
             success: true,
-            message: "Payment verified successfully",
-            orderId: updatedOrder._id
+            message: result.alreadyVerified
+                ? "Payment already verified"
+                : "Payment verified successfully",
+            orderId: result.order._id
         });
 
     } catch (error) {

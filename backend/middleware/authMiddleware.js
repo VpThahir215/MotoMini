@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken'
 const authMiddleware = (req, res, next) => {
     try {
         // Get token from cookie
-        const token = req.cookies.accessToken;
+        const token = req.cookies?.accessToken;
 
         if (!token) {   
             return res.status(401).json({
