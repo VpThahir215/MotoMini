@@ -17,17 +17,25 @@ const createHttpError = (message, statusCode) => {
 };
 
 const normalizePaymentCreationError = (error) => {
-    if (error?.statusCode && error?.message) {
-        return error;
-    }
-
-    // Razorpay SDK wraps HTTP errors as { statusCode, error: { code, description } }
+    // Never forward an upstream gateway 401/403 as a client 401/403,
+    // otherwise frontend Axios interceptors mistake it for an expired user JWT.
     if (error?.error?.description) {
+        if (error.statusCode === 401 || error.statusCode === 403) {
+            return createHttpError(
+                "Payment gateway authentication failed. Please contact support.",
+                502
+            );
+        }
+
         const statusCode =
             error.statusCode && error.statusCode >= 400 && error.statusCode < 600
                 ? error.statusCode
                 : 502;
         return createHttpError(error.error.description, statusCode);
+    }
+
+    if (error?.statusCode && error?.message) {
+        return error;
     }
 
     if (error?.message) {
@@ -239,6 +247,16 @@ export const createRazorpayOrder = async (
         }
 
         if (!razorpayOrder?.id) {
+            if (
+                !process.env.RAZORPAY_KEY_ID?.trim() ||
+                !process.env.RAZORPAY_KEY_SECRET?.trim()
+            ) {
+                throw createHttpError(
+                    "Payment gateway credentials are not configured.",
+                    502
+                );
+            }
+
             razorpayOrder = await razorpay.orders.create({
                 amount: Math.round(totalAmount * 100),
                 currency: "INR",

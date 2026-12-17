@@ -156,9 +156,27 @@ export const verifyPayment = async (req, res, next) => {
         }
 
         // 5. Fetch payment directly from Razorpay
-        const payment = await razorpay.payments.fetch(
-            razorpay_payment_id
-        );
+        let payment;
+        try {
+            payment = await razorpay.payments.fetch(
+                razorpay_payment_id
+            );
+        } catch (razorpayError) {
+            if (razorpayError?.statusCode === 401 || razorpayError?.statusCode === 403) {
+                return res.status(502).json({
+                    success: false,
+                    message: "Payment gateway authentication failed. Please contact support."
+                });
+            }
+
+            return res.status(502).json({
+                success: false,
+                message:
+                    razorpayError?.error?.description ||
+                    razorpayError?.message ||
+                    "Unable to verify payment with Razorpay"
+            });
+        }
 
         // 6. Confirm payment ID and order ID match
         if (

@@ -19,9 +19,14 @@ import razorpayWebhookRouter from './routes/razorpayWebhookRoutes'
 
 const app=express()
 const PORT = process.env.PORT || 3001;
+const allowedOrigin = (process.env.CLIENT_URL || "http://localhost:5173")
+    .trim()
+    .replace(/\/$/, "");
+
+app.set("trust proxy", 1);
 
 app.use(cors({
-    origin: process.env.CLIENT_URL || "http://localhost:5173",
+    origin: allowedOrigin,
     credentials: true
 }));
 app.use(

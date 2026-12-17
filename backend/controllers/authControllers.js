@@ -9,13 +9,21 @@ const hashToken = (token) => {
         .update(token)
         .digest('hex');
 };
-const isProduction = process.env.NODE_ENV === "production";
+const isProduction =
+  process.env.NODE_ENV === "production" ||
+  process.env.RENDER === "true" ||
+  Boolean(process.env.CLIENT_URL?.trim().startsWith("https://"));
 
 const cookieOptions = {
   httpOnly: true,
   secure: isProduction,
   sameSite: isProduction ? "none" : "lax",
   path: "/"
+};
+
+const clearAuthCookies = (res) => {
+  res.clearCookie("accessToken", cookieOptions);
+  res.clearCookie("refreshToken", cookieOptions);
 };
 
 export const authRegister=async (req,res,next)=>{
@@ -66,15 +74,14 @@ export const authLogin = async (req, res, next) => {
 
 export const refreshAccessToken = async (req, res) => {
   try {
-    console.log("Refreshing access token...");
-
     // 1. Get refresh token from cookie
     const refreshToken = req.cookies?.refreshToken;
 
     if (!refreshToken) {
+      clearAuthCookies(res);
       return res.status(401).json({
         success: false,
-        message: "Refresh token not provided"
+        message: "Refresh token not provided. Please login again."
       });
     }
     
@@ -89,9 +96,10 @@ export const refreshAccessToken = async (req, res) => {
       .select("+refreshTokenHash");
 
     if (!user || user.isBlocked) {
+      clearAuthCookies(res);
       return res.status(401).json({
         success: false,
-        message: "User not found or blocked"
+        message: "User not found or blocked. Please login again."
       });
     }
 
@@ -99,9 +107,10 @@ export const refreshAccessToken = async (req, res) => {
     const hashedToken = hashToken(refreshToken);
 
     if (hashedToken !== user.refreshTokenHash) {
+      clearAuthCookies(res);
       return res.status(401).json({
         success: false,
-        message: "Invalid refresh token"
+        message: "Invalid refresh token. Please login again."
       });
     }
 
@@ -125,11 +134,11 @@ export const refreshAccessToken = async (req, res) => {
 
   } catch (error) {
     console.error("REFRESH ERROR:", error.name);
-    console.error("ERROR MESSAGE:", error.message);
+    clearAuthCookies(res);
 
     return res.status(401).json({
       success: false,
-      message: "Invalid or expired refresh token"
+      message: "Invalid or expired refresh token. Please login again."
     });
   }
 };
@@ -192,8 +201,7 @@ export const authLogout = async (req, res, next) => {
         await logoutUser(refreshToken);
 
         // Remove both cookies from the browser
-        res.clearCookie("accessToken", cookieOptions);
-        res.clearCookie("refreshToken", cookieOptions);
+        clearAuthCookies(res);
 
         return res.status(200).json({
             success: true,
