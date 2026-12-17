@@ -2,12 +2,19 @@
 import React, { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
-import { placeOrder, createPaymentOrder } from "../services/orderService";
+
+import {
+  placeOrder,
+  createPaymentOrder,
+  verifyPayment,
+} from "../services/orderService";
+
 import {
   FiLock,
   FiDollarSign,
   FiCreditCard,
 } from "react-icons/fi";
+
 import { FaUniversity } from "react-icons/fa";
 
 // Load Razorpay Checkout SDK
@@ -52,7 +59,13 @@ const Checkout = () => {
 
   const product = state?.product;
   const cartItems = state?.cartItems || [];
-  const items = cartItems.length ? cartItems : product ? [product] : [];
+
+  const items = cartItems.length
+    ? cartItems
+    : product
+      ? [product]
+      : [];
+
   const isBuyNow = !!product;
 
   const [quantity, setQuantity] = useState(product?.quantity || 1);
@@ -86,6 +99,8 @@ const Checkout = () => {
 
   const handlePlaceOrder = async () => {
     if (isProcessing) return;
+
+    console.log("SELECTED PAYMENT METHOD:", payment);
 
     // 1. Validate customer details
     if (!formData.name.trim()) {
@@ -133,6 +148,14 @@ const Checkout = () => {
       return;
     }
 
+    if (
+      !Number.isInteger(quantity) ||
+      quantity < 1
+    ) {
+      toast.error("Please select a valid quantity.");
+      return;
+    }
+
     const orderProducts = isBuyNow
       ? [{ ...product, quantity }]
       : items;
@@ -149,6 +172,8 @@ const Checkout = () => {
     try {
       setIsProcessing(true);
 
+      console.log("Payment condition:", payment === "cod");
+
       // 2. Cash on Delivery
       if (payment === "cod") {
         await placeOrder(order);
@@ -156,6 +181,7 @@ const Checkout = () => {
         sessionStorage.removeItem("checkoutIdempotencyKey");
 
         toast.success("Order placed successfully!");
+
         navigate("/orderSucces");
         return;
       }
@@ -164,29 +190,24 @@ const Checkout = () => {
       const isScriptLoaded = await loadRazorpayScript();
 
       if (!isScriptLoaded) {
-        toast.error("Razorpay SDK failed to load.");
-        return;
+        throw new Error("Razorpay SDK failed to load.");
       }
 
       // 4. Create Razorpay order through backend
-      // Send products, customer details and idempotency key
       const response = await createPaymentOrder(
         order.products,
         formData,
         idempotencyKey
       );
 
-      if (!response.success) {
+      if (!response?.success || !response?.order) {
         throw new Error("Unable to create payment order.");
       }
 
       const razorpayOrder = response.order;
 
-      // Store MotoMini order ID for verification
-      const motoMiniOrderId = razorpayOrder.motoMiniOrderId;
-
-      if (!motoMiniOrderId) {
-        throw new Error("MotoMini order ID was not returned.");
+      if (!response.key || !razorpayOrder.id) {
+        throw new Error("Invalid Razorpay order response.");
       }
 
       // 5. Configure Razorpay Checkout
@@ -208,40 +229,96 @@ const Checkout = () => {
           color: "#D3AF37",
         },
 
-        // Payment success callback
-        // Backend signature verification comes next
-        handler: function (paymentResponse) {
-          console.log("Payment response:", paymentResponse);
-          console.log("MotoMini order ID:", motoMiniOrderId);
+        // Razorpay payment success callback
+        handler: async function (paymentResponse) {
+          try {
+            console.log(
+              "Razorpay payment response:",
+              paymentResponse
+            );
 
-          toast.success("Payment received. Verification pending.");
+            // 6. Verify payment with MotoMini backend
+            const verification = await verifyPayment({
+              razorpay_order_id:
+                paymentResponse.razorpay_order_id,
 
-          // Do not mark the order as Paid here.
-          // Backend must verify the Razorpay signature.
+              razorpay_payment_id:
+                paymentResponse.razorpay_payment_id,
+
+              razorpay_signature:
+                paymentResponse.razorpay_signature,
+            });
+
+            if (!verification?.success) {
+              throw new Error(
+                verification?.message ||
+                  "Payment verification failed."
+              );
+            }
+
+            // Only navigate after backend verification
+            sessionStorage.removeItem("checkoutIdempotencyKey");
+
+            toast.success("Payment successful! Order confirmed.");
+
+            navigate("/orderSucces");
+
+          } catch (error) {
+            console.error(
+              "Payment verification error:",
+              error.response?.data || error
+            );
+
+            toast.error(
+              error.response?.data?.message ||
+                error.message ||
+                "Payment verification failed. Please contact support."
+            );
+
+          } finally {
+            setIsProcessing(false);
+          }
         },
 
+        // Customer closes Razorpay popup
         modal: {
           ondismiss: function () {
-            console.log("Razorpay Checkout closed by customer.");
+            console.log("Razorpay Checkout closed.");
+
+            setIsProcessing(false);
           },
         },
       };
 
-      // 6. Open Razorpay Checkout
+      // 7. Create Razorpay instance
       const razorpayInstance = new window.Razorpay(options);
 
-      razorpayInstance.on("payment.failed", function (response) {
-        console.error("Payment failed:", response.error);
+      // 8. Handle payment failure
+      razorpayInstance.on(
+        "payment.failed",
+        function (response) {
+          console.error(
+            "Razorpay payment failed:",
+            response.error
+          );
 
-        toast.error(
-          response.error?.description || "Payment failed."
-        );
-      });
+          toast.error(
+            response.error?.description ||
+              "Payment failed. Please try again."
+          );
 
+          setIsProcessing(false);
+        }
+      );
+
+      // 9. Open Razorpay popup
       razorpayInstance.open();
 
     } catch (error) {
-      console.error("Payment error:", error.response?.data || error);
+      console.error(
+        "Payment error:",
+        error.response?.data || error
+      );
 
       const message =
         error.response?.data?.message ||
@@ -250,7 +327,6 @@ const Checkout = () => {
 
       toast.error(message);
 
-    } finally {
       setIsProcessing(false);
     }
   };
@@ -337,10 +413,26 @@ const Checkout = () => {
 
             <div className="grid grid-cols-2 gap-6 mt-8">
               {[
-                { name: "city", label: "City", placeholder: "City" },
-                { name: "state", label: "State", placeholder: "State" },
-                { name: "pinCode", label: "Pin Code", placeholder: "PIN code" },
-                { name: "country", label: "Country", placeholder: "Country" },
+                {
+                  name: "city",
+                  label: "City",
+                  placeholder: "City",
+                },
+                {
+                  name: "state",
+                  label: "State",
+                  placeholder: "State",
+                },
+                {
+                  name: "pinCode",
+                  label: "Pin Code",
+                  placeholder: "PIN code",
+                },
+                {
+                  name: "country",
+                  label: "Country",
+                  placeholder: "Country",
+                },
               ].map((field) => (
                 <div key={field.name}>
                   <label className="block uppercase text-xs tracking-[3px] text-gray-400 mb-3">
@@ -369,7 +461,9 @@ const Checkout = () => {
                   value: "cod",
                   title: "Cash on Delivery",
                   description: "Pay when your order arrives",
-                  icon: <FiDollarSign className="text-yellow-500 text-2xl" />,
+                  icon: (
+                    <FiDollarSign className="text-yellow-500 text-2xl" />
+                  ),
                 },
                 {
                   value: "upi",
@@ -381,24 +475,31 @@ const Checkout = () => {
                   value: "card",
                   title: "Credit / Debit Card",
                   description: "Visa, Mastercard, RuPay",
-                  icon: <FiCreditCard className="text-yellow-500 text-2xl" />,
+                  icon: (
+                    <FiCreditCard className="text-yellow-500 text-2xl" />
+                  ),
                 },
                 {
                   value: "bank",
                   title: "Net Banking",
                   description: "All major banks supported",
-                  icon: <FaUniversity className="text-yellow-500 text-2xl" />,
+                  icon: (
+                    <FaUniversity className="text-yellow-500 text-2xl" />
+                  ),
                 },
               ].map((method) => (
                 <label
                   key={method.value}
                   className={`flex items-center gap-5 p-6 border-b border-yellow-900 cursor-pointer transition ${
-                    payment === method.value ? "bg-[#171300]" : "bg-[#111]"
+                    payment === method.value
+                      ? "bg-[#171300]"
+                      : "bg-[#111]"
                   }`}
                 >
                   <input
                     type="radio"
                     name="payment"
+                    value={method.value}
                     checked={payment === method.value}
                     onChange={() => setPayment(method.value)}
                     className="accent-yellow-500 w-5 h-5"
@@ -410,6 +511,7 @@ const Checkout = () => {
                     <h3 className="font-semibold text-lg">
                       {method.title}
                     </h3>
+
                     <p className="text-gray-500 text-sm">
                       {method.description}
                     </p>
@@ -423,12 +525,17 @@ const Checkout = () => {
               disabled={isProcessing}
               className="w-full mt-12 bg-yellow-500 text-black py-5 uppercase tracking-[4px] font-bold hover:bg-yellow-400 transition disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {isProcessing ? "Processing..." : "Place Order →"}
+              {isProcessing
+                ? "Processing..."
+                : "Place Order →"}
             </button>
 
             <div className="flex justify-center items-center gap-2 mt-6 text-gray-500 text-sm">
               <FiLock className="text-yellow-500" />
-              <span>Your payment information is secure & encrypted.</span>
+
+              <span>
+                Your payment information is secure & encrypted.
+              </span>
             </div>
           </div>
 
@@ -442,7 +549,9 @@ const Checkout = () => {
 
               <div className="p-6 space-y-6">
                 {items.map((item) => {
-                  const itemQuantity = isBuyNow ? quantity : item.quantity;
+                  const itemQuantity = isBuyNow
+                    ? quantity
+                    : item.quantity;
 
                   const imageUrl =
                     typeof item.image === "string"
@@ -459,13 +568,17 @@ const Checkout = () => {
                         />
 
                         <div className="flex-1">
-                          <h3 className="font-semibold">{item.name}</h3>
+                          <h3 className="font-semibold">
+                            {item.name}
+                          </h3>
 
                           {isBuyNow ? (
                             <div className="flex items-center border border-yellow-700 rounded-md w-fit mt-3">
                               <button
+                                type="button"
                                 onClick={() =>
-                                  quantity > 1 && setQuantity(quantity - 1)
+                                  quantity > 1 &&
+                                  setQuantity(quantity - 1)
                                 }
                                 className="w-8 h-8 hover:bg-yellow-500 hover:text-black"
                               >
@@ -477,7 +590,10 @@ const Checkout = () => {
                               </span>
 
                               <button
-                                onClick={() => setQuantity(quantity + 1)}
+                                type="button"
+                                onClick={() =>
+                                  setQuantity(quantity + 1)
+                                }
                                 className="w-8 h-8 hover:bg-yellow-500 hover:text-black"
                               >
                                 +
@@ -490,7 +606,8 @@ const Checkout = () => {
                           )}
 
                           <p className="text-yellow-500 font-bold mt-2">
-                            ₹{(item.price * itemQuantity).toFixed(2)}
+                            ₹
+                            {(item.price * itemQuantity).toFixed(2)}
                           </p>
                         </div>
                       </div>
@@ -501,22 +618,38 @@ const Checkout = () => {
                 })}
 
                 <div className="flex justify-between">
-                  <span className="text-gray-400">Subtotal</span>
+                  <span className="text-gray-400">
+                    Subtotal
+                  </span>
+
                   <span>₹{subtotal.toFixed(2)}</span>
                 </div>
 
                 <div className="flex justify-between">
-                  <span className="text-gray-400">Shipping</span>
-                  <span className="text-green-400">FREE</span>
+                  <span className="text-gray-400">
+                    Shipping
+                  </span>
+
+                  <span className="text-green-400">
+                    FREE
+                  </span>
                 </div>
 
                 <div className="flex justify-between">
-                  <span className="text-gray-400">Delivery</span>
-                  <span className="text-green-400">FREE</span>
+                  <span className="text-gray-400">
+                    Delivery
+                  </span>
+
+                  <span className="text-green-400">
+                    FREE
+                  </span>
                 </div>
 
                 <div className="flex justify-between">
-                  <span className="text-gray-400">Discount</span>
+                  <span className="text-gray-400">
+                    Discount
+                  </span>
+
                   <span>₹0.00</span>
                 </div>
 
