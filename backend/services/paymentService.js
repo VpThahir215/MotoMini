@@ -8,11 +8,33 @@ import Idempotency from "../models/idempotencyModel.js";
 import clearProductCache from "../utils/clearProductCache.js";
 
 const ONLINE_PAYMENT_METHODS = ["upi", "card", "bank", "razorpay"];
+const PROCESSING_LEASE_MS = 2 * 60 * 1000;
 
 const createHttpError = (message, statusCode) => {
     const error = new Error(message);
     error.statusCode = statusCode;
     return error;
+};
+
+const normalizePaymentCreationError = (error) => {
+    if (error?.statusCode && error?.message) {
+        return error;
+    }
+
+    // Razorpay SDK wraps HTTP errors as { statusCode, error: { code, description } }
+    if (error?.error?.description) {
+        const statusCode =
+            error.statusCode && error.statusCode >= 400 && error.statusCode < 600
+                ? error.statusCode
+                : 502;
+        return createHttpError(error.error.description, statusCode);
+    }
+
+    if (error?.message) {
+        return createHttpError(error.message, error.statusCode || 500);
+    }
+
+    return createHttpError("Unable to create payment order. Please try again.", 502);
 };
 
 export const createRazorpayOrder = async (
@@ -36,8 +58,9 @@ export const createRazorpayOrder = async (
         key: idempotencyKey
     });
 
-    if (existingRequest) {
+    const lockThreshold = new Date(Date.now() - PROCESSING_LEASE_MS);
 
+    if (existingRequest) {
         if (existingRequest.requestHash !== requestHash) {
             throw createHttpError(
                 "Idempotency key reused with different request",
@@ -45,26 +68,32 @@ export const createRazorpayOrder = async (
             );
         }
 
-        if (existingRequest.status === "Completed") {
+        if (existingRequest.status === "Completed" && existingRequest.response) {
             return existingRequest.response;
         }
 
-        if (existingRequest.status === "Processing") {
+        const isActiveProcessing =
+            existingRequest.status === "Processing" &&
+            existingRequest.processingStartedAt &&
+            existingRequest.processingStartedAt > lockThreshold;
+
+        if (isActiveProcessing) {
             throw createHttpError(
                 "Payment request is already processing",
                 409
             );
         }
 
-        if (existingRequest.status === "Failed") {
+        if (existingRequest.status === "Failed" && existingRequest.retryable === false) {
             throw createHttpError(
-                "Previous payment request failed",
-                409
+                existingRequest.errorMessage || "Payment request cannot be retried",
+                400
             );
         }
     }
 
-    // 3. Validate products and calculate total (do NOT deduct stock before payment capture)
+    // 3. Validate products and calculate total BEFORE acquiring the idempotency lock
+    // so validation or stock errors do not poison the idempotency key.
     let totalAmount = 0;
     const orderProducts = [];
 
@@ -109,89 +138,216 @@ export const createRazorpayOrder = async (
 
     totalAmount = Math.round(totalAmount);
 
-    // 4. Create Processing idempotency record
-    let idempotencyRecord;
+    if (totalAmount < 1) {
+        throw createHttpError("Order total must be at least 1 INR", 400);
+    }
 
-    try {
-        idempotencyRecord = await Idempotency.create({
-            user: userId,
-            key: idempotencyKey,
-            requestHash,
-            status: "Processing"
-        });
+    // 4. Atomically acquire or reclaim the Processing idempotency lock
+    let idempotencyRecord = null;
 
-    } catch (error) {
+    if (existingRequest) {
+        idempotencyRecord = await Idempotency.findOneAndUpdate(
+            {
+                user: userId,
+                key: idempotencyKey,
+                requestHash,
+                $or: [
+                    { status: "Failed", retryable: { $ne: false } },
+                    { status: "Processing", processingStartedAt: { $lte: lockThreshold } },
+                    { status: "Processing", processingStartedAt: null }
+                ]
+            },
+            {
+                $set: {
+                    status: "Processing",
+                    processingStartedAt: new Date(),
+                    errorMessage: null
+                }
+            },
+            { new: true }
+        );
 
-        if (error.code === 11000) {
+        if (!idempotencyRecord) {
+            const latest = await Idempotency.findOne({
+                user: userId,
+                key: idempotencyKey
+            });
+
+            if (latest?.requestHash !== requestHash) {
+                throw createHttpError(
+                    "Idempotency key reused with different request",
+                    409
+                );
+            }
+
+            if (latest?.status === "Completed" && latest.response) {
+                return latest.response;
+            }
+
             throw createHttpError(
                 "This payment request is already being processed",
                 409
             );
         }
+    } else {
+        try {
+            idempotencyRecord = await Idempotency.create({
+                user: userId,
+                key: idempotencyKey,
+                requestHash,
+                status: "Processing",
+                processingStartedAt: new Date(),
+                retryable: true
+            });
+        } catch (error) {
+            if (error.code === 11000) {
+                const latest = await Idempotency.findOne({
+                    user: userId,
+                    key: idempotencyKey
+                });
 
-        throw error;
+                if (latest?.requestHash !== requestHash) {
+                    throw createHttpError(
+                        "Idempotency key reused with different request",
+                        409
+                    );
+                }
+
+                if (latest?.status === "Completed" && latest.response) {
+                    return latest.response;
+                }
+
+                throw createHttpError(
+                    "This payment request is already being processed",
+                    409
+                );
+            }
+
+            throw error;
+        }
     }
 
     try {
 
-        // 5. Create Razorpay order
-        const razorpayOrder = await razorpay.orders.create({
-            amount: Math.round(totalAmount * 100),
-            currency: "INR",
-            receipt: `receipt_${idempotencyRecord._id}`
+        // 5. Recover existing Razorpay order from a partial failure, or create one
+        let razorpayOrder = idempotencyRecord.razorpayOrder;
+
+        if (!razorpayOrder?.id && idempotencyRecord.razorpayOrderId) {
+            razorpayOrder = await razorpay.orders.fetch(
+                idempotencyRecord.razorpayOrderId
+            );
+        }
+
+        if (!razorpayOrder?.id) {
+            razorpayOrder = await razorpay.orders.create({
+                amount: Math.round(totalAmount * 100),
+                currency: "INR",
+                receipt: `receipt_${idempotencyRecord._id}`
+            });
+
+            // Persist Razorpay order immediately so any subsequent DB error can recover without creating a second Razorpay order
+            await Idempotency.updateOne(
+                { _id: idempotencyRecord._id },
+                {
+                    $set: {
+                        razorpayOrderId: razorpayOrder.id,
+                        razorpayOrder
+                    }
+                }
+            );
+        }
+
+        // 6. Reuse existing pending order if a previous DB save succeeded, else create it
+        let motoMiniOrder = await Order.findOne({
+            razorpayOrderId: razorpayOrder.id
         });
 
-        // 6. Create pending MotoMini order with stockDeducted: false
-        const motoMiniOrder = await Order.create({
-            user: userId,
+        if (!motoMiniOrder) {
+            try {
+                motoMiniOrder = await Order.create({
+                    user: userId,
 
-            customer: {
-                name: customer.name.trim(),
-                email: customer.email.trim(),
-                phone: customer.phone.trim(),
-                address: customer.address.trim(),
-                city: customer.city.trim(),
-                state: customer.state.trim(),
-                pinCode: customer.pinCode.trim(),
-                country: customer.country.trim()
-            },
+                    customer: {
+                        name: customer.name.trim(),
+                        email: customer.email.trim(),
+                        phone: customer.phone.trim(),
+                        address: customer.address.trim(),
+                        city: customer.city.trim(),
+                        state: customer.state.trim(),
+                        pinCode: customer.pinCode.trim(),
+                        country: customer.country.trim()
+                    },
 
-            paymentMethod: normalizedPaymentMethod,
-            paymentStatus: "Pending",
-            stockDeducted: false,
+                    paymentMethod: normalizedPaymentMethod,
+                    paymentStatus: "Pending",
+                    stockDeducted: false,
 
-            razorpayOrderId: razorpayOrder.id,
+                    razorpayOrderId: razorpayOrder.id,
 
-            products: orderProducts,
+                    products: orderProducts,
 
-            subtotal: totalAmount,
-            total: totalAmount,
+                    subtotal: totalAmount,
+                    total: totalAmount,
 
-            status: "Pending"
-        });
+                    status: "Pending"
+                });
+            } catch (orderError) {
+                if (orderError.code === 11000) {
+                    motoMiniOrder = await Order.findOne({
+                        razorpayOrderId: razorpayOrder.id
+                    });
+                } else {
+                    throw orderError;
+                }
+            }
+        }
 
-        // 7. Store both order references in idempotency response
+        if (!motoMiniOrder) {
+            throw createHttpError("Failed to create MotoMini order", 500);
+        }
+
+        // 7. Store both order references in idempotency response and mark Completed
         const response = {
             ...razorpayOrder,
             motoMiniOrderId: motoMiniOrder._id
         };
 
-        idempotencyRecord.status = "Completed";
-        idempotencyRecord.razorpayOrderId = razorpayOrder.id;
-        idempotencyRecord.response = response;
-
-        await idempotencyRecord.save();
+        await Idempotency.updateOne(
+            { _id: idempotencyRecord._id },
+            {
+                $set: {
+                    status: "Completed",
+                    razorpayOrderId: razorpayOrder.id,
+                    razorpayOrder,
+                    response,
+                    retryable: false,
+                    errorMessage: null
+                }
+            }
+        );
 
         // 8. Return Razorpay details to frontend
         return response;
 
     } catch (error) {
+        const normalizedError = normalizePaymentCreationError(error);
 
-        // Mark request as failed
-        idempotencyRecord.status = "Failed";
-        await idempotencyRecord.save();
+        try {
+            await Idempotency.updateOne(
+                { _id: idempotencyRecord._id },
+                {
+                    $set: {
+                        status: "Failed",
+                        retryable: true,
+                        errorMessage: normalizedError.message
+                    }
+                }
+            );
+        } catch (saveError) {
+            console.error("Failed to update idempotency record:", saveError.message);
+        }
 
-        throw error;
+        throw normalizedError;
     }
 };
 

@@ -21,8 +21,28 @@ const idempotencySchema = new mongoose.Schema({
         default: "Processing"
     },
 
+    processingStartedAt: {
+        type: Date,
+        default: null
+    },
+
+    retryable: {
+        type: Boolean,
+        default: true
+    },
+
+    errorMessage: {
+        type: String,
+        default: null
+    },
+
     razorpayOrderId: {
         type: String,
+        default: null
+    },
+
+    razorpayOrder: {
+        type: mongoose.Schema.Types.Mixed,
         default: null
     },
 
