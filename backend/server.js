@@ -13,6 +13,8 @@ import orderRouter from './routes/orderRoutes.js'
 import uploadRouter from './routes/uploadRoutes.js'
 import redisClient from './config/redis.js'
 import routerRdis from './routes/redisRoutes.js'
+import paymentRouter from './routes/paymentRoutes.js'
+import razorpayWebhookRouter from './routes/razorpayWebhookRoutes.js'
 
 
 
@@ -23,6 +25,11 @@ app.use(cors({
     origin: process.env.CLIENT_URL || "http://localhost:5173",
     credentials: true
 }));
+app.use(
+  "/api/webhooks/razorpay",
+  express.raw({ type: "application/json" }),
+  razorpayWebhookRouter
+);
 
 app.use(express.json())
 app.use(cookieParser())
@@ -33,6 +40,7 @@ app.use("/api/wishlist",whishlistRouter)
 app.use("/api/cart",routerCart)
 app.use('/api/auth',routeAuth)
 app.use('/api/products',routerProduct)
+app.use("/api/payments", paymentRouter);
 app.get('/',(req,res,next)=>{
       try{
     res.status(201).json({
