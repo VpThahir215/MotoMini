@@ -1,9 +1,37 @@
 import api from "./api";
 
-export const placeOrder = async (order) => {
-  const response = await api.post("/orders", order);
+export const placeOrder = async (order, idempotencyKey) => {
+  const response = await api.post("/orders", order, {
+    headers: {
+      "Idempotency-Key": idempotencyKey
+    }
+  });
+
   return response.data;
 };
+
+export const createPaymentOrder = async (
+    products,
+    customer,
+    idempotencyKey
+) => {
+
+    const response = await api.post(
+        "/payments/create-order",
+        {
+            products,
+            customer
+        },
+        {
+            headers: {
+                "Idempotency-Key": idempotencyKey
+            }
+        }
+    );
+
+    return response.data;
+};
+
 
 export const getOrders = async () => {
     const response = await api.get("/orders");
@@ -22,3 +50,12 @@ const respons =  await api.patch(`/orders/admin/${id}`,{status:status});
 export const deleteOrder=async (id)=>{
   await api.delete(`/orders/${id}`)
 }
+
+export const verifyPayment = async (paymentData) => {
+  const response = await api.post(
+    "/payments/verify",
+    paymentData
+  );
+
+  return response.data;
+};
