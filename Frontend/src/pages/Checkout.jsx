@@ -289,6 +289,12 @@ const Checkout = () => {
               error.response?.data || error
             );
 
+            if (error.response?.status === 401) {
+              toast.error("Your session has expired. Please login again.");
+              navigate("/login", { replace: true });
+              return;
+            }
+
             toast.error(
               error.response?.data?.message ||
                 error.message ||
@@ -339,6 +345,13 @@ const Checkout = () => {
         "Payment error:",
         error.response?.data || error
       );
+
+      if (error.response?.status === 401) {
+        toast.error("Your session has expired. Please login again.");
+        setIsProcessing(false);
+        navigate("/login", { replace: true });
+        return;
+      }
 
       const message =
         error.response?.data?.message ||

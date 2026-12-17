@@ -47,6 +47,8 @@ api.interceptors.response.use(
 
                 return api(originalRequest);
             } catch (refreshError) {
+                localStorage.removeItem('user');
+                localStorage.removeItem('admin');
                 return Promise.reject(refreshError);
             }
         }
