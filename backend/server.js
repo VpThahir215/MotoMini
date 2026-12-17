@@ -14,8 +14,7 @@ import uploadRouter from './routes/uploadRoutes.js'
 import redisClient from './config/redis.js'
 import routerRdis from './routes/redisRoutes.js'
 import paymentRouter from './routes/paymentRoutes.js'
-import razorpayWebhookRouter from './routes/razorpayWebhookRoutes.js'
-
+import razorpayWebhookRouter from './routes/razorpayWebhookRoutes'
 
 
 const app=express()
