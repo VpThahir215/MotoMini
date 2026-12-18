@@ -2,7 +2,7 @@
 import mongoose from "mongoose";
 import Product from "../models/productModel.js";
 import Order from "../models/orderModel.js";
-import razorpay from "../config/razorpay.js";
+import razorpay, { getRazorpayConfigStatus } from "../config/razorpay.js";
 import { generateRequestHash } from "../utils/generateRequestHash.js";
 import Idempotency from "../models/idempotencyModel.js";
 import clearProductCache from "../utils/clearProductCache.js";
@@ -17,21 +17,59 @@ const createHttpError = (message, statusCode) => {
 };
 
 const normalizePaymentCreationError = (error) => {
-    // Never forward an upstream gateway 401/403 as a client 401/403,
-    // otherwise frontend Axios interceptors mistake it for an expired user JWT.
+    const { keyMode } = getRazorpayConfigStatus();
+
+    // Razorpay SDK wraps HTTP errors as { statusCode, error: { code, description } }
     if (error?.error?.description) {
         if (error.statusCode === 401 || error.statusCode === 403) {
+            console.error("Razorpay Gateway Auth Error:", {
+                statusCode: error.statusCode,
+                code: error.error.code,
+                description: error.error.description,
+                keyMode
+            });
             return createHttpError(
-                "Payment gateway authentication failed. Please contact support.",
+                "Payment gateway authentication failed. Please verify Razorpay API keys and Test/Live mode.",
                 502
             );
         }
 
+        if (error.statusCode === 400 || error.statusCode === 422) {
+            console.error("Razorpay Validation Error:", {
+                statusCode: error.statusCode,
+                code: error.error.code,
+                description: error.error.description
+            });
+            return createHttpError(error.error.description, 400);
+        }
+
+        console.error("Razorpay Gateway Error:", {
+            statusCode: error.statusCode,
+            code: error.error.code,
+            description: error.error.description
+        });
         const statusCode =
-            error.statusCode && error.statusCode >= 400 && error.statusCode < 600
+            error.statusCode && error.statusCode >= 500 && error.statusCode < 600
                 ? error.statusCode
                 : 502;
         return createHttpError(error.error.description, statusCode);
+    }
+
+    // Razorpay SDK v2.9.x throws a TypeError in normalizeError() when err.response is undefined (network failure)
+    if (
+        error instanceof TypeError ||
+        error?.code === "ECONNREFUSED" ||
+        error?.code === "ETIMEDOUT" ||
+        error?.code === "ENOTFOUND"
+    ) {
+        console.error("Razorpay Network Error:", {
+            name: error?.name,
+            code: error?.code
+        });
+        return createHttpError(
+            "Unable to reach Razorpay payment gateway. Please try again.",
+            502
+        );
     }
 
     if (error?.statusCode && error?.message) {
@@ -247,12 +285,23 @@ export const createRazorpayOrder = async (
         }
 
         if (!razorpayOrder?.id) {
-            if (
-                !process.env.RAZORPAY_KEY_ID?.trim() ||
-                !process.env.RAZORPAY_KEY_SECRET?.trim()
-            ) {
+            const configStatus = getRazorpayConfigStatus();
+
+            if (!configStatus.hasKeyId || !configStatus.hasKeySecret) {
+                console.error("Razorpay Config Error:", {
+                    hasKeyId: configStatus.hasKeyId,
+                    hasKeySecret: configStatus.hasKeySecret
+                });
                 throw createHttpError(
-                    "Payment gateway credentials are not configured.",
+                    "Payment gateway credentials are not configured on the server.",
+                    502
+                );
+            }
+
+            if (!configStatus.isValidKeyPrefix) {
+                console.error("Razorpay Config Error: Invalid key ID prefix");
+                throw createHttpError(
+                    "Payment gateway key configuration is invalid on the server.",
                     502
                 );
             }

@@ -6,10 +6,18 @@ export const verifyRazorpaySignature = (
     razorpayPaymentId,
     razorpaySignature
 ) => {
+    const keySecret = process.env.RAZORPAY_KEY_SECRET
+        ?.trim()
+        .replace(/^["']|["']$/g, "")
+        .trim();
+
+    if (!keySecret) {
+        return false;
+    }
 
     const generatedSignature = createHmac(
         "sha256",
-        process.env.RAZORPAY_KEY_SECRET
+        keySecret
     )
         .update(`${razorpayOrderId}|${razorpayPaymentId}`)
         .digest("hex");

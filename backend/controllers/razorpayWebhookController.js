@@ -13,7 +13,10 @@ export const handleRazorpayWebhook = async (req, res) => {
     const signature = req.headers["x-razorpay-signature"];
     const eventId = req.headers["x-razorpay-event-id"];
 
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET
+      ?.trim()
+      .replace(/^["']|["']$/g, "")
+      .trim();
 
     // 2. Validate required information
     if (!signature || !eventId || !webhookSecret) {

@@ -4,7 +4,7 @@ import {
     confirmPaidOrderAndDeductStock
 } from "../services/paymentService.js";
 import Order from "../models/orderModel.js";
-import razorpay from "../config/razorpay.js";
+import razorpay, { sanitizeEnvValue } from "../config/razorpay.js";
 import { verifyRazorpaySignature } from "../utils/verifyRazorpaySignature.js";
 
 // Create Razorpay order
@@ -71,7 +71,7 @@ export const createPaymentOrder = async (req, res, next) => {
             success: true,
             message: "Razorpay order created successfully",
             order: razorpayOrder,
-            key: process.env.RAZORPAY_KEY_ID
+            key: sanitizeEnvValue(process.env.RAZORPAY_KEY_ID)
         });
 
     } catch (error) {
@@ -163,9 +163,23 @@ export const verifyPayment = async (req, res, next) => {
             );
         } catch (razorpayError) {
             if (razorpayError?.statusCode === 401 || razorpayError?.statusCode === 403) {
+                console.error("Razorpay Verify Auth Error:", {
+                    statusCode: razorpayError.statusCode,
+                    code: razorpayError.error?.code,
+                    description: razorpayError.error?.description
+                });
                 return res.status(502).json({
                     success: false,
-                    message: "Payment gateway authentication failed. Please contact support."
+                    message: "Payment gateway authentication failed. Please verify Razorpay API keys."
+                });
+            }
+
+            if (razorpayError?.statusCode === 400 || razorpayError?.statusCode === 404) {
+                return res.status(razorpayError.statusCode).json({
+                    success: false,
+                    message:
+                        razorpayError?.error?.description ||
+                        "Invalid Razorpay payment reference"
                 });
             }
 
@@ -173,8 +187,7 @@ export const verifyPayment = async (req, res, next) => {
                 success: false,
                 message:
                     razorpayError?.error?.description ||
-                    razorpayError?.message ||
-                    "Unable to verify payment with Razorpay"
+                    "Unable to reach Razorpay to verify payment"
             });
         }
 
